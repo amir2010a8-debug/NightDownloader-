@@ -1,0 +1,1139 @@
+name: Build APK
+
+# این فایل تنها فایل لازم است: همه فایل‌های پروژه را خودش می‌سازد و APK را می‌سازد.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Create project files
+        shell: bash
+        run: |
+          cat > "settings.gradle" <<'NIGHTDL_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "NightDL"
+          include ':app'
+          NIGHTDL_EOF
+          cat > "build.gradle" <<'NIGHTDL_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          NIGHTDL_EOF
+          cat > "gradle.properties" <<'NIGHTDL_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          NIGHTDL_EOF
+          mkdir -p "app"
+          cat > "app/build.gradle" <<'NIGHTDL_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.nightdl.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.nightdl.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+          }
+          NIGHTDL_EOF
+          mkdir -p "app/src/main"
+          cat > "app/src/main/AndroidManifest.xml" <<'NIGHTDL_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+              <application
+                  android:label="دانلود شبانه"
+                  android:allowBackup="false"
+                  android:supportsRtl="true"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".DownloadService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+
+                  <receiver
+                      android:name=".AlarmReceiver"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+
+              </application>
+          </manifest>
+          NIGHTDL_EOF
+          mkdir -p "app/src/main/java/com/nightdl/app"
+          cat > "app/src/main/java/com/nightdl/app/Scheduler.java" <<'NIGHTDL_EOF'
+          package com.nightdl.app;
+
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.List;
+          import java.util.Locale;
+
+          /** Time window math, alarms and shared settings. */
+          final class Scheduler {
+              static final String PREFS = "nightdl";
+              static final String ACTION_START = "com.nightdl.app.START";
+              static final String ACTION_STOP = "com.nightdl.app.STOP";
+              static final String EXTRA_END = "end";
+              static final int SAFETY_MIN = 3;
+
+              private static final int RC_START = 11;
+              private static final int RC_STOP = 12;
+
+              private Scheduler() {
+              }
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /** Start of the free data window, minutes after midnight. */
+              static int startMinutes(Context c) {
+                  return prefs(c).getInt("start", 120);
+              }
+
+              /** Stop moment (window end minus safety margin), minutes after midnight. */
+              static int endMinutes(Context c) {
+                  int e = prefs(c).getInt("end", 420) - SAFETY_MIN;
+                  return ((e % 1440) + 1440) % 1440;
+              }
+
+              static List<String> parseLinks(String text) {
+                  List<String> out = new ArrayList<String>();
+                  if (text == null) {
+                      return out;
+                  }
+                  String[] lines = text.split("\\r?\\n");
+                  for (String line : lines) {
+                      String t = line.trim();
+                      String low = t.toLowerCase(Locale.US);
+                      if ((low.startsWith("http://") || low.startsWith("https://")) && !out.contains(t)) {
+                          out.add(t);
+                      }
+                  }
+                  return out;
+              }
+
+              private static Calendar at(int minutesOfDay, long base) {
+                  Calendar cal = Calendar.getInstance();
+                  cal.setTimeInMillis(base);
+                  cal.set(Calendar.HOUR_OF_DAY, minutesOfDay / 60);
+                  cal.set(Calendar.MINUTE, minutesOfDay % 60);
+                  cal.set(Calendar.SECOND, 0);
+                  cal.set(Calendar.MILLISECOND, 0);
+                  return cal;
+              }
+
+              /** First moment strictly after 'after' that has the given time of day. */
+              static long nextOccurrence(int minutesOfDay, long after) {
+                  Calendar cal = at(minutesOfDay, after);
+                  if (cal.getTimeInMillis() <= after) {
+                      cal.add(Calendar.DAY_OF_YEAR, 1);
+                  }
+                  return cal.getTimeInMillis();
+              }
+
+              /** Last moment at or before 'now' that has the given time of day. */
+              static long prevOccurrence(int minutesOfDay, long now) {
+                  Calendar cal = at(minutesOfDay, now);
+                  if (cal.getTimeInMillis() > now) {
+                      cal.add(Calendar.DAY_OF_YEAR, -1);
+                  }
+                  return cal.getTimeInMillis();
+              }
+
+              /** End (ms) of the current window if 'now' is inside it, otherwise -1. */
+              static long currentWindowEnd(Context c, long now) {
+                  long prevStart = prevOccurrence(startMinutes(c), now);
+                  long end = nextOccurrence(endMinutes(c), prevStart);
+                  return now < end ? end : -1L;
+              }
+
+              private static PendingIntent pending(Context c, String action, int requestCode) {
+                  Intent i = new Intent(c, AlarmReceiver.class);
+                  i.setAction(action);
+                  return PendingIntent.getBroadcast(c, requestCode, i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              private static void setAlarm(AlarmManager am, long at, PendingIntent pi) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
+                          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                      } else {
+                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                      }
+                  } catch (SecurityException e) {
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                  }
+              }
+
+              /** (Re)sets the next start alarm and the next stop alarm. Safe to call repeatedly. */
+              static void arm(Context c) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  long now = System.currentTimeMillis();
+                  setAlarm(am, nextOccurrence(startMinutes(c), now), pending(c, ACTION_START, RC_START));
+                  setAlarm(am, nextOccurrence(endMinutes(c), now), pending(c, ACTION_STOP, RC_STOP));
+              }
+
+              static void disarm(Context c) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  am.cancel(pending(c, ACTION_START, RC_START));
+                  am.cancel(pending(c, ACTION_STOP, RC_STOP));
+              }
+
+              /** Starts the download service until the given moment. */
+              static boolean startUntil(Context c, long endMs) {
+                  if (endMs <= System.currentTimeMillis()) {
+                      return false;
+                  }
+                  try {
+                      Intent i = new Intent(c, DownloadService.class);
+                      i.putExtra(EXTRA_END, endMs);
+                      c.startForegroundService(i);
+                      return true;
+                  } catch (Exception e) {
+                      prefs(c).edit().putString("lastMsg", "شروع سرویس ممکن نشد: " + e.getClass().getSimpleName()).apply();
+                      return false;
+                  }
+              }
+
+              /** Starts downloading right now if the current time is inside the window. */
+              static boolean startIfInWindow(Context c) {
+                  long end = currentWindowEnd(c, System.currentTimeMillis());
+                  return end > 0 && startUntil(c, end);
+              }
+          }
+          NIGHTDL_EOF
+          mkdir -p "app/src/main/java/com/nightdl/app"
+          cat > "app/src/main/java/com/nightdl/app/AlarmReceiver.java" <<'NIGHTDL_EOF'
+          package com.nightdl.app;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class AlarmReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context ctx, Intent intent) {
+                  String action = intent == null ? null : intent.getAction();
+                  if (Scheduler.ACTION_START.equals(action)) {
+                      if (Scheduler.prefs(ctx).getBoolean("armed", false)) {
+                          Scheduler.arm(ctx);
+                          Scheduler.startIfInWindow(ctx);
+                      }
+                  } else if (Scheduler.ACTION_STOP.equals(action)) {
+                      ctx.stopService(new Intent(ctx, DownloadService.class));
+                  }
+              }
+          }
+          NIGHTDL_EOF
+          mkdir -p "app/src/main/java/com/nightdl/app"
+          cat > "app/src/main/java/com/nightdl/app/BootReceiver.java" <<'NIGHTDL_EOF'
+          package com.nightdl.app;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context ctx, Intent intent) {
+                  if (Scheduler.prefs(ctx).getBoolean("armed", false)) {
+                      Scheduler.arm(ctx);
+                      Scheduler.startIfInWindow(ctx);
+                  }
+              }
+          }
+          NIGHTDL_EOF
+          mkdir -p "app/src/main/java/com/nightdl/app"
+          cat > "app/src/main/java/com/nightdl/app/DownloadService.java" <<'NIGHTDL_EOF'
+          package com.nightdl.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.net.Uri;
+          import android.os.Environment;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import android.provider.MediaStore;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.MalformedURLException;
+          import java.net.URL;
+          import java.net.URLConnection;
+          import java.net.URLDecoder;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+
+          /**
+           * Foreground service that downloads the saved links one by one, resuming partial files,
+           * and stops by itself at the end of the free-data window.
+           */
+          public class DownloadService extends Service {
+              private static final String CHANNEL = "nightdl";
+              private static final int NID_PROGRESS = 1;
+              private static final int NID_DONE = 2;
+              private static final int RESULT_OK = 1;
+              private static final int RESULT_INTERRUPTED = 0;
+
+              /** Permanent problem with one link (404, bad URL...). It is skipped. */
+              private static class Fatal extends Exception {
+                  Fatal(String message) {
+                      super(message);
+                  }
+              }
+
+              private volatile boolean stopped = false;
+              private volatile long endMs = 0L;
+              private Thread worker;
+              private PowerManager.WakeLock wakeLock;
+              private NotificationManager nm;
+              private long lastNotify = 0L;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                  NotificationChannel channel = new NotificationChannel(CHANNEL, "NightDL", NotificationManager.IMPORTANCE_LOW);
+                  nm.createNotificationChannel(channel);
+                  startForeground(NID_PROGRESS, notification("در حال آماده‌سازی...", true),
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+
+                  long end = intent == null ? 0L : intent.getLongExtra(Scheduler.EXTRA_END, 0L);
+                  if (worker != null && worker.isAlive()) {
+                      if (end > endMs) {
+                          endMs = end;
+                      }
+                      return START_NOT_STICKY;
+                  }
+                  if (end <= System.currentTimeMillis()) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  endMs = end;
+                  stopped = false;
+
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nightdl:download");
+                  wakeLock.acquire(6L * 60L * 60L * 1000L);
+
+                  worker = new Thread(this::runAll, "nightdl-worker");
+                  worker.start();
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  stopped = true;
+                  try {
+                      if (wakeLock != null && wakeLock.isHeld()) {
+                          wakeLock.release();
+                      }
+                  } catch (RuntimeException ignored) {
+                      // nothing to do
+                  }
+                  super.onDestroy();
+              }
+
+              private boolean shouldStop() {
+                  return stopped || System.currentTimeMillis() >= endMs;
+              }
+
+              private void runAll() {
+                  SharedPreferences p = Scheduler.prefs(this);
+                  List<String> links = Scheduler.parseLinks(p.getString("links", ""));
+                  int total = links.size();
+                  int pendingCount = 0;
+                  int failed = 0;
+
+                  try {
+                      for (int i = 0; i < total; i++) {
+                          String link = links.get(i);
+                          if (isDone(link)) {
+                              continue;
+                          }
+                          if (shouldStop()) {
+                              pendingCount++;
+                              continue;
+                          }
+                          try {
+                              int r = download(link, i + 1, total);
+                              if (r == RESULT_OK) {
+                                  markDone(link);
+                              } else {
+                                  pendingCount++;
+                              }
+                          } catch (Fatal f) {
+                              failed++;
+                              status("لینک " + (i + 1) + " ناموفق: " + f.getMessage());
+                          }
+                      }
+                  } catch (Throwable t) {
+                      pendingCount++;
+                      status("خطا: " + t.getClass().getSimpleName());
+                  }
+
+                  String msg;
+                  if (total == 0) {
+                      msg = "لینکی وجود ندارد.";
+                  } else if (pendingCount == 0) {
+                      msg = "همه دانلودها تمام شد";
+                      if (failed > 0) {
+                          msg = msg + " (" + failed + " لینک ناموفق)";
+                      }
+                      p.edit().putBoolean("armed", false).apply();
+                      Scheduler.disarm(this);
+                  } else {
+                      msg = "متوقف شد؛ " + pendingCount + " فایل برای شب بعد مانده.";
+                  }
+                  p.edit().putString("lastMsg", msg).apply();
+                  if (nm != null) {
+                      nm.notify(NID_DONE, notification(msg, false));
+                  }
+                  stopSelf();
+              }
+
+              private int download(String link, int idx, int total) throws Fatal {
+                  URL first;
+                  try {
+                      first = new URL(link);
+                  } catch (MalformedURLException e) {
+                      throw new Fatal("آدرس نامعتبر");
+                  }
+                  File part = new File(tmpDir(), "p_" + Integer.toHexString(link.hashCode()) + ".part");
+                  while (!shouldStop()) {
+                      try {
+                          return attempt(first, part, idx, total);
+                      } catch (IOException e) {
+                          status("قطع شد، تلاش دوباره... (" + idx + "/" + total + ")");
+                          sleepWhileRunning(10000L);
+                      }
+                  }
+                  return RESULT_INTERRUPTED;
+              }
+
+              private int attempt(URL first, File part, int idx, int total) throws IOException, Fatal {
+                  long existing = part.exists() ? part.length() : 0L;
+                  URL url = first;
+                  HttpURLConnection c = null;
+                  int code = 0;
+                  int hops = 0;
+
+                  while (true) {
+                      c = (HttpURLConnection) url.openConnection();
+                      c.setInstanceFollowRedirects(false);
+                      c.setConnectTimeout(30000);
+                      c.setReadTimeout(30000);
+                      c.setRequestProperty("User-Agent",
+                              "Mozilla/5.0 (Linux; Android 13; SM-A045F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+                      c.setRequestProperty("Accept-Encoding", "identity");
+                      if (existing > 0) {
+                          c.setRequestProperty("Range", "bytes=" + existing + "-");
+                      }
+                      code = c.getResponseCode();
+                      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                          String loc = c.getHeaderField("Location");
+                          c.disconnect();
+                          hops++;
+                          if (loc == null || hops > 8) {
+                              throw new Fatal("تغییر مسیر نامعتبر");
+                          }
+                          url = new URL(url, loc);
+                          continue;
+                      }
+                      break;
+                  }
+
+                  try {
+                      if (code == 416) {
+                          String cr = c.getHeaderField("Content-Range");
+                          if (existing > 0 && cr != null && cr.trim().endsWith("/" + existing)) {
+                              finalizeFile(part, nameFrom(c.getHeaderField("Content-Disposition"), first, idx));
+                              return RESULT_OK;
+                          }
+                          part.delete();
+                          throw new IOException("range reset");
+                      }
+                      if (code != 200 && code != 206) {
+                          if (code >= 500 || code == 408 || code == 429) {
+                              throw new IOException("HTTP " + code);
+                          }
+                          throw new Fatal("HTTP " + code);
+                      }
+
+                      boolean append = (code == 206 && existing > 0);
+                      if (!append) {
+                          existing = 0L;
+                      }
+                      long len = c.getContentLengthLong();
+                      long expectedTotal = len >= 0 ? existing + len : -1L;
+                      String name = nameFrom(c.getHeaderField("Content-Disposition"), first, idx);
+
+                      InputStream in = c.getInputStream();
+                      FileOutputStream out = new FileOutputStream(part, append);
+                      long done = existing;
+                      long base = existing;
+                      long t0 = System.currentTimeMillis();
+                      try {
+                          byte[] buf = new byte[64 * 1024];
+                          while (true) {
+                              if (shouldStop()) {
+                                  return RESULT_INTERRUPTED;
+                              }
+                              int n = in.read(buf);
+                              if (n < 0) {
+                                  break;
+                              }
+                              out.write(buf, 0, n);
+                              done += n;
+                              long now = System.currentTimeMillis();
+                              if (now - lastNotify >= 1000L) {
+                                  lastNotify = now;
+                                  long sec = Math.max(1L, (now - t0) / 1000L);
+                                  long kbps = (done - base) / 1024L / sec;
+                                  String pct = expectedTotal > 0 ? (done * 100L / expectedTotal) + "% " : "";
+                                  status(idx + "/" + total + "  " + name + "\n" + pct + (done / 1048576L) + " MB  "
+                                          + kbps + " KB/s");
+                              }
+                          }
+                      } finally {
+                          try {
+                              out.close();
+                          } catch (IOException ignored) {
+                              // nothing to do
+                          }
+                          try {
+                              in.close();
+                          } catch (IOException ignored) {
+                              // nothing to do
+                          }
+                      }
+
+                      if (expectedTotal >= 0 && done < expectedTotal) {
+                          throw new IOException("incomplete");
+                      }
+                      status("در حال انتقال به پوشه Download: " + name);
+                      finalizeFile(part, name);
+                      return RESULT_OK;
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              /** Copies the finished temp file into the public Download/NightDL folder. */
+              private void finalizeFile(File part, String name) throws IOException {
+                  ContentResolver resolver = getContentResolver();
+                  String mime = URLConnection.guessContentTypeFromName(name);
+                  if (mime == null) {
+                      mime = "application/octet-stream";
+                  }
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NightDL");
+                  v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                  Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) {
+                      throw new IOException("insert failed");
+                  }
+                  try {
+                      OutputStream os = resolver.openOutputStream(uri);
+                      if (os == null) {
+                          throw new IOException("open failed");
+                      }
+                      InputStream is = new FileInputStream(part);
+                      try {
+                          byte[] buf = new byte[256 * 1024];
+                          int n;
+                          while ((n = is.read(buf)) > 0) {
+                              os.write(buf, 0, n);
+                          }
+                          os.flush();
+                      } finally {
+                          try {
+                              is.close();
+                          } catch (IOException ignored) {
+                              // nothing to do
+                          }
+                          try {
+                              os.close();
+                          } catch (IOException ignored) {
+                              // nothing to do
+                          }
+                      }
+                      ContentValues done = new ContentValues();
+                      done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                      resolver.update(uri, done, null, null);
+                  } catch (IOException e) {
+                      resolver.delete(uri, null, null);
+                      throw e;
+                  }
+                  part.delete();
+              }
+
+              private File tmpDir() {
+                  File base = getExternalFilesDir(null);
+                  if (base == null) {
+                      base = getFilesDir();
+                  }
+                  File t = new File(base, "tmp");
+                  if (!t.exists()) {
+                      t.mkdirs();
+                  }
+                  return t;
+              }
+
+              private static String nameFrom(String cd, URL url, int idx) {
+                  String n = null;
+                  if (cd != null) {
+                      String low = cd.toLowerCase(Locale.US);
+                      int i = low.indexOf("filename*=");
+                      if (i >= 0) {
+                          String v = cd.substring(i + 10);
+                          int semi = v.indexOf(';');
+                          if (semi >= 0) {
+                              v = v.substring(0, semi);
+                          }
+                          v = v.trim();
+                          int q = v.indexOf("''");
+                          if (q >= 0) {
+                              v = v.substring(q + 2);
+                          }
+                          try {
+                              n = URLDecoder.decode(v.replace("+", "%2B"), "UTF-8");
+                          } catch (Exception e) {
+                              n = null;
+                          }
+                      }
+                      if (n == null) {
+                          i = low.indexOf("filename=");
+                          if (i >= 0) {
+                              String v = cd.substring(i + 9);
+                              int semi = v.indexOf(';');
+                              if (semi >= 0) {
+                                  v = v.substring(0, semi);
+                              }
+                              v = v.trim();
+                              if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+                                  v = v.substring(1, v.length() - 1);
+                              }
+                              n = v;
+                          }
+                      }
+                  }
+                  if (n == null || n.trim().isEmpty()) {
+                      String path = url.getPath();
+                      if (path != null) {
+                          int s = path.lastIndexOf('/');
+                          String seg = s >= 0 ? path.substring(s + 1) : path;
+                          try {
+                              seg = URLDecoder.decode(seg.replace("+", "%2B"), "UTF-8");
+                          } catch (Exception e) {
+                              // keep the raw segment
+                          }
+                          n = seg;
+                      }
+                  }
+                  if (n == null || n.trim().isEmpty()) {
+                      n = "download_" + idx;
+                  }
+                  n = n.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+                  if (n.isEmpty()) {
+                      n = "download_" + idx;
+                  }
+                  if (n.length() > 120) {
+                      n = n.substring(n.length() - 120);
+                  }
+                  return n;
+              }
+
+              private boolean isDone(String link) {
+                  Set<String> done = Scheduler.prefs(this).getStringSet("done", new HashSet<String>());
+                  return done.contains(link);
+              }
+
+              private void markDone(String link) {
+                  SharedPreferences p = Scheduler.prefs(this);
+                  Set<String> copy = new HashSet<String>(p.getStringSet("done", new HashSet<String>()));
+                  copy.add(link);
+                  p.edit().putStringSet("done", copy).apply();
+              }
+
+              private void sleepWhileRunning(long ms) {
+                  long until = System.currentTimeMillis() + ms;
+                  while (!shouldStop() && System.currentTimeMillis() < until) {
+                      try {
+                          Thread.sleep(500L);
+                      } catch (InterruptedException e) {
+                          Thread.currentThread().interrupt();
+                          return;
+                      }
+                  }
+              }
+
+              private void status(String text) {
+                  Scheduler.prefs(this).edit().putString("lastMsg", text).apply();
+                  if (nm != null) {
+                      nm.notify(NID_PROGRESS, notification(text, true));
+                  }
+              }
+
+              private Notification notification(String text, boolean ongoing) {
+                  Intent open = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+                  Notification.Builder b = new Notification.Builder(this, CHANNEL);
+                  b.setSmallIcon(ongoing ? android.R.drawable.stat_sys_download : android.R.drawable.stat_sys_download_done);
+                  b.setContentTitle("دانلود شبانه");
+                  b.setContentText(text);
+                  b.setStyle(new Notification.BigTextStyle().bigText(text));
+                  b.setOngoing(ongoing);
+                  b.setOnlyAlertOnce(true);
+                  b.setContentIntent(pi);
+                  return b.build();
+              }
+          }
+          NIGHTDL_EOF
+          mkdir -p "app/src/main/java/com/nightdl/app"
+          cat > "app/src/main/java/com/nightdl/app/MainActivity.java" <<'NIGHTDL_EOF'
+          package com.nightdl.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlarmManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+
+          public class MainActivity extends Activity {
+              private EditText linksEdit;
+              private EditText startEdit;
+              private EditText endEdit;
+              private TextView statusView;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable ticker = new Runnable() {
+                  @Override
+                  public void run() {
+                      refresh();
+                      handler.postDelayed(this, 2000L);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  buildUi();
+                  loadPrefs();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (Scheduler.prefs(this).getBoolean("armed", false)) {
+                      // Re-arm: picks up the exact-alarm permission if it was just granted.
+                      Scheduler.arm(this);
+                  }
+                  handler.post(ticker);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(ticker);
+              }
+
+              // ---------------------------------------------------------------- UI
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private TextView label(String text) {
+                  TextView tv = new TextView(this);
+                  tv.setText(text);
+                  tv.setTextSize(14f);
+                  tv.setPadding(0, dp(12), 0, dp(4));
+                  return tv;
+              }
+
+              private Button button(String text, View.OnClickListener listener) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(listener);
+                  return b;
+              }
+
+              private void buildUi() {
+                  ScrollView scroll = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(16), dp(16), dp(16), dp(32));
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  scroll.addView(root);
+
+                  TextView title = new TextView(this);
+                  title.setText("دانلود شبانه");
+                  title.setTextSize(22f);
+                  root.addView(title);
+
+                  root.addView(label("لینک‌های مستقیم دانلود (هر خط یک لینک)"));
+                  linksEdit = new EditText(this);
+                  linksEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  linksEdit.setMinLines(6);
+                  linksEdit.setGravity(Gravity.TOP | Gravity.LEFT);
+                  linksEdit.setTextDirection(View.TEXT_DIRECTION_LTR);
+                  linksEdit.setHint("https://example.com/file1.mp4");
+                  root.addView(linksEdit);
+
+                  root.addView(label("شروع بسته شبانه (مثلاً 02:00)"));
+                  startEdit = new EditText(this);
+                  startEdit.setInputType(InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_TIME);
+                  root.addView(startEdit);
+
+                  root.addView(label("پایان بسته شبانه (مثلاً 07:00)؛ برنامه ۳ دقیقه زودتر قطع می‌کند"));
+                  endEdit = new EditText(this);
+                  endEdit.setInputType(InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_TIME);
+                  root.addView(endEdit);
+
+                  root.addView(button("ذخیره و فعال‌سازی", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onArm();
+                      }
+                  }));
+                  root.addView(button("تست ۲ دقیقه‌ای (همین الان، از اینترنت اصلی مصرف می‌شود)", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onTest();
+                      }
+                  }));
+                  root.addView(button("لغو و توقف", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          onCancel();
+                      }
+                  }));
+                  root.addView(button("تنظیم باتری: بدون محدودیت", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openBatterySettings();
+                      }
+                  }));
+                  root.addView(button("پاک کردن تاریخچه دانلودهای تمام‌شده", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Scheduler.prefs(MainActivity.this).edit().remove("done").apply();
+                          toast("تاریخچه پاک شد.");
+                          refresh();
+                      }
+                  }));
+
+                  statusView = new TextView(this);
+                  statusView.setTextSize(15f);
+                  statusView.setPadding(0, dp(16), 0, 0);
+                  root.addView(statusView);
+
+                  TextView note = new TextView(this);
+                  note.setText("فایل‌ها در پوشه Download/NightDL ذخیره می‌شوند. شب گوشی را به شارژر بزن و برنامه را از Recent Apps قفل کن.");
+                  note.setTextSize(13f);
+                  note.setPadding(0, dp(16), 0, 0);
+                  root.addView(note);
+
+                  setContentView(scroll);
+              }
+
+              private void loadPrefs() {
+                  SharedPreferences p = Scheduler.prefs(this);
+                  linksEdit.setText(p.getString("links", ""));
+                  startEdit.setText(formatMinutes(p.getInt("start", 120)));
+                  endEdit.setText(formatMinutes(p.getInt("end", 420)));
+              }
+
+              private static String formatMinutes(int m) {
+                  return String.format(Locale.US, "%02d:%02d", m / 60, m % 60);
+              }
+
+              private static int parseMinutes(String s) {
+                  try {
+                      String[] parts = s.trim().split(":");
+                      int hh = Integer.parseInt(parts[0].trim());
+                      int mm = Integer.parseInt(parts[1].trim());
+                      if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+                          return -1;
+                      }
+                      return hh * 60 + mm;
+                  } catch (Exception e) {
+                      return -1;
+                  }
+              }
+
+              private void toast(String text) {
+                  Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+              }
+
+              // ---------------------------------------------------------------- actions
+
+              private boolean save() {
+                  String text = linksEdit.getText().toString();
+                  if (Scheduler.parseLinks(text).isEmpty()) {
+                      toast("حداقل یک لینک که با http یا https شروع شود وارد کن.");
+                      return false;
+                  }
+                  int s = parseMinutes(startEdit.getText().toString());
+                  int e = parseMinutes(endEdit.getText().toString());
+                  if (s < 0 || e < 0) {
+                      toast("ساعت را به شکل 02:00 وارد کن.");
+                      return false;
+                  }
+                  Scheduler.prefs(this).edit()
+                          .putString("links", text)
+                          .putInt("start", s)
+                          .putInt("end", e)
+                          .apply();
+                  return true;
+              }
+
+              private void onArm() {
+                  if (!save()) {
+                      return;
+                  }
+                  Scheduler.prefs(this).edit().putBoolean("armed", true).apply();
+                  askPermissions();
+                  Scheduler.arm(this);
+                  boolean started = Scheduler.startIfInWindow(this);
+                  toast(started ? "الان داخل بازه شبانه هستی؛ دانلود شروع شد."
+                          : "فعال شد. در ساعت شروع خودکار دانلود می‌کند.");
+                  refresh();
+              }
+
+              private void onTest() {
+                  if (!save()) {
+                      return;
+                  }
+                  askPermissions();
+                  boolean started = Scheduler.startUntil(this, System.currentTimeMillis() + 2L * 60L * 1000L);
+                  toast(started ? "تست شروع شد (۲ دقیقه). نوتیفیکیشن را ببین." : "شروع تست ممکن نشد.");
+              }
+
+              private void onCancel() {
+                  Scheduler.prefs(this).edit().putBoolean("armed", false).apply();
+                  Scheduler.disarm(this);
+                  stopService(new Intent(this, DownloadService.class));
+                  toast("متوقف و غیرفعال شد.");
+                  refresh();
+              }
+
+              private void askPermissions() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                                  != PackageManager.PERMISSION_GRANTED) {
+                              requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                          }
+                      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                          if (!am.canScheduleExactAlarms()) {
+                              Intent i = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                      Uri.parse("package:" + getPackageName()));
+                              startActivity(i);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      // permissions are optional helpers; the app keeps working
+                  }
+              }
+
+              private void openBatterySettings() {
+                  try {
+                      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                              Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                      } catch (Exception e2) {
+                          toast("تنظیمات باتری باز نشد؛ دستی: تنظیمات > برنامه‌ها > دانلود شبانه > باتری > بدون محدودیت");
+                      }
+                  }
+              }
+
+              private void refresh() {
+                  SharedPreferences p = Scheduler.prefs(this);
+                  boolean armed = p.getBoolean("armed", false);
+                  List<String> links = Scheduler.parseLinks(p.getString("links", ""));
+                  Set<String> done = p.getStringSet("done", new HashSet<String>());
+                  int doneCount = 0;
+                  for (String l : links) {
+                      if (done.contains(l)) {
+                          doneCount++;
+                      }
+                  }
+                  StringBuilder sb = new StringBuilder();
+                  if (armed) {
+                      long next = Scheduler.nextOccurrence(Scheduler.startMinutes(this), System.currentTimeMillis());
+                      sb.append("وضعیت: فعال\nشروع بعدی: ")
+                              .append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(next)));
+                  } else {
+                      sb.append("وضعیت: غیرفعال");
+                  }
+                  sb.append("\nدانلود شده: ").append(doneCount).append(" از ").append(links.size());
+                  String last = p.getString("lastMsg", "");
+                  if (!last.isEmpty()) {
+                      sb.append("\nآخرین پیام: ").append(last);
+                  }
+                  statusView.setText(sb.toString());
+              }
+          }
+          NIGHTDL_EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Make sure Android platform 34 is installed
+        continue-on-error: true
+        shell: bash
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" "platforms;android-34" "build-tools;34.0.0" || true
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        shell: bash
+        run: gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightDL-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
